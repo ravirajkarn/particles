@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>particles.ts + C++ WebAssembly</title>
+  </head>
+  <body>
+    <div class="hud" aria-label="Particle stats and mode controls">
+      <div class="hud-stats">
+        <span class="hud-badge">WASM</span>
+        <span><strong data-count>--</strong> particles</span>
+        <span><strong data-fps>--</strong> fps</span>
+      </div>
+      <div class="hud-modes">
+        <button class="hud-btn active" type="button" data-mode="repulse">Repulse</button>
+        <button class="hud-btn" type="button" data-mode="grab">Grab</button>
+        <button class="hud-btn" type="button" data-mode="bubble">Bubble</button>
+      </div>
+    </div>
+    <div id="particles-js"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
