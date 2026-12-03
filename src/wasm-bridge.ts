@@ -97,10 +97,16 @@ function getCompiledModule(): Promise<WebAssembly.Module> {
   return compiledModulePromise;
 }
 
+const EMPTY_F32 = new Float32Array(0);
+const EMPTY_I32 = new Int32Array(0);
+const EMPTY_U16 = new Uint16Array(0);
+const EMPTY_U8 = new Uint8Array(0);
+
 export class WasmKernel {
-  private exports: WasmExports;
+  private exports: WasmExports | null;
   maxParticles: number;
   private maxLinks: number;
+  private disposed = false;
 
   x!: Float32Array;
   y!: Float32Array;
@@ -144,6 +150,7 @@ export class WasmKernel {
   }
 
   private allocate(maxParticles: number, maxLinks: number): void {
+    if (!this.exports) return;
     const endPtr = this.exports.init_buffers(maxParticles, maxLinks);
     if (endPtr === 0) {
       throw new Error("particles-wasm: failed to grow WebAssembly memory");
@@ -154,10 +161,11 @@ export class WasmKernel {
   }
 
   private bindViews(): void {
-    const buf = this.exports.memory.buffer;
+    const ex = this.exports;
+    if (!ex) return;
+    const buf = ex.memory.buffer;
     const mp = this.maxParticles;
     const ml = this.maxLinks;
-    const ex = this.exports;
 
     this.x = new Float32Array(buf, ex.ptr_x(), mp);
     this.y = new Float32Array(buf, ex.ptr_y(), mp);
@@ -185,7 +193,7 @@ export class WasmKernel {
   }
 
   ensureCapacity(requiredParticles: number, activeCount: number): void {
-    if (requiredParticles <= this.maxParticles) return;
+    if (this.disposed || requiredParticles <= this.maxParticles) return;
 
     const newMax = Math.max(requiredParticles, this.maxParticles * 2);
     const newLinks = Math.min(newMax * 24, 131072);
@@ -225,18 +233,49 @@ export class WasmKernel {
   }
 
   resolveOverlap(idx: number, w: number, h: number, hasPos: boolean, px: number, py: number): void {
-    this.exports.resolve_overlap(idx, w, h, hasPos ? 1 : 0, px, py);
+    this.exports?.resolve_overlap(idx, w, h, hasPos ? 1 : 0, px, py);
   }
 
   step(): void {
-    this.exports.step();
+    this.exports?.step();
   }
 
   getLinkCount(): number {
-    return this.exports.get_link_count();
+    return this.exports?.get_link_count() ?? 0;
   }
 
   getGrabCount(): number {
-    return this.exports.get_grab_count();
+    return this.exports?.get_grab_count() ?? 0;
+  }
+
+  /** Release Wasm instance and linear-memory TypedArray views so they can be GC'd immediately. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.exports = null;
+    this.maxParticles = 0;
+    this.maxLinks = 0;
+    this.x = EMPTY_F32;
+    this.y = EMPTY_F32;
+    this.vx = EMPTY_F32;
+    this.vy = EMPTY_F32;
+    this.vxI = EMPTY_F32;
+    this.vyI = EMPTY_F32;
+    this.radius = EMPTY_F32;
+    this.radiusBubble = EMPTY_F32;
+    this.vs = EMPTY_F32;
+    this.opacity = EMPTY_F32;
+    this.opacityBubble = EMPTY_F32;
+    this.vo = EMPTY_F32;
+    this.flags = EMPTY_U8;
+    this.bucketHead = EMPTY_I32;
+    this.bucketCount = EMPTY_I32;
+    this.bucketAlpha = EMPTY_F32;
+    this.linkA = EMPTY_U16;
+    this.linkB = EMPTY_U16;
+    this.linkNext = EMPTY_I32;
+    this.grabIdx = EMPTY_U16;
+    this.grabAlpha = EMPTY_F32;
+    this.params = EMPTY_F32;
   }
 }

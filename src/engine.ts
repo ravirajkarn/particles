@@ -69,6 +69,8 @@ export class ParticlesEngine {
   private imgObj: HTMLImageElement | undefined;
   private imgError = false;
   private countSvg = 0;
+  private pendingObjectUrls = new Set<string>();
+  private pendingImages = new Set<HTMLImageElement>();
 
   private animFrameId: number | null = null;
   private lastTimestamp = 0;
@@ -514,7 +516,7 @@ export class ParticlesEngine {
   }
 
   densityAutoParticles(): void {
-    if (!this.config.particles.number.density.enable) return;
+    if (this.destroyed || !this.config.particles.number.density.enable) return;
     let area = (this.canvasEl.width * this.canvasEl.height) / 1000;
     if (this.retinaActive) {
       area = area / (this.pxRatio * 2);
@@ -535,6 +537,7 @@ export class ParticlesEngine {
   }
 
   pushParticles(nb: number, pos?: Position): void {
+    if (this.destroyed) return;
     const countToAdd = Math.max(0, Math.floor(nb));
     if (countToAdd === 0) return;
 
@@ -545,6 +548,7 @@ export class ParticlesEngine {
   }
 
   removeParticles(nb: number): void {
+    if (this.destroyed) return;
     const countToRemove = Math.max(0, Math.floor(nb));
     if (countToRemove === 0) return;
     const nextLen = Math.max(0, this.records.length - countToRemove);
@@ -983,7 +987,7 @@ export class ParticlesEngine {
   }
 
   private createSvgImg(record: ParticleRecord): void {
-    if (!this.sourceSvg || !record.img) return;
+    if (this.destroyed || !this.sourceSvg || !record.img) return;
     const opacity = this.kernel.opacity[record.index];
     const colorValue = record.color.rgb
       ? `rgba(${record.color.rgb.r},${record.color.rgb.g},${record.color.rgb.b},${opacity})`
@@ -995,16 +999,35 @@ export class ParticlesEngine {
     const svgBlob = new Blob([coloredSvg], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(svgBlob);
     const img = new Image();
+    this.pendingObjectUrls.add(url);
+    this.pendingImages.add(img);
+
+    const releasePending = (): void => {
+      if (this.pendingObjectUrls.delete(url)) {
+        URL.revokeObjectURL(url);
+      }
+      this.pendingImages.delete(img);
+    };
+
+    const signal = this.abortController.signal;
     img.addEventListener(
       "load",
       () => {
+        releasePending();
+        if (this.destroyed) return;
         if (record.img) {
           record.img.obj = img;
         }
-        URL.revokeObjectURL(url);
         this.countSvg++;
       },
-      { once: true },
+      { once: true, signal },
+    );
+    img.addEventListener(
+      "error",
+      () => {
+        releasePending();
+      },
+      { once: true, signal },
     );
     img.src = url;
   }
@@ -1017,8 +1040,10 @@ export class ParticlesEngine {
       return;
     }
 
+    const signal = this.abortController.signal;
+
     if (this.imgType === "svg") {
-      fetch(src)
+      fetch(src, { signal })
         .then((res) => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.text();
@@ -1030,26 +1055,33 @@ export class ParticlesEngine {
           this.startLoop();
         })
         .catch(() => {
-          this.imgError = true;
+          if (!this.destroyed) {
+            this.imgError = true;
+          }
         });
     } else {
       const img = new Image();
+      this.pendingImages.add(img);
       img.addEventListener(
         "load",
         () => {
+          this.pendingImages.delete(img);
           if (this.destroyed) return;
           this.imgObj = img;
           this.initCanvasAndParticles();
           this.startLoop();
         },
-        { once: true },
+        { once: true, signal },
       );
       img.addEventListener(
         "error",
         () => {
-          this.imgError = true;
+          this.pendingImages.delete(img);
+          if (!this.destroyed) {
+            this.imgError = true;
+          }
         },
-        { once: true },
+        { once: true, signal },
       );
       img.src = src;
     }
@@ -1064,6 +1096,10 @@ export class ParticlesEngine {
       this.initCanvasAndParticles();
       this.startLoop();
     }
+  }
+
+  get isDestroyed(): boolean {
+    return this.destroyed;
   }
 
   destroy(): void {
@@ -1081,8 +1117,30 @@ export class ParticlesEngine {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.abortController.abort();
+
+    for (const img of this.pendingImages) {
+      img.src = "";
+    }
+    this.pendingImages.clear();
+    for (const url of this.pendingObjectUrls) {
+      URL.revokeObjectURL(url);
+    }
+    this.pendingObjectUrls.clear();
+
     this.records.length = 0;
+    this.imgObj = undefined;
+    this.sourceSvg = undefined;
+    this.polygonVerts = null;
+    this.starVerts = null;
+    this.grabNext = new Int32Array(0);
+    this.pBucketNext = new Int32Array(0);
+    this.kernel.dispose();
+    this.canvasEl.width = 0;
+    this.canvasEl.height = 0;
     this.canvasEl.remove();
-    this.onDestroyCallback?.();
+
+    const onDestroy = this.onDestroyCallback;
+    this.onDestroyCallback = undefined;
+    onDestroy?.();
   }
 }

@@ -10,6 +10,7 @@ export { WasmKernel } from "./wasm-bridge.ts";
 export const pJSDom: ParticlesEngine[] = [];
 
 const CANVAS_CLASS = "particles-js-canvas-el";
+const pendingInits = new WeakMap<HTMLElement, symbol>();
 
 async function initParticles(
   tagIdOrParams?: string | ParticlesParams,
@@ -30,6 +31,9 @@ async function initParticles(
     return null;
   }
 
+  const initToken = Symbol("particles-init");
+  pendingInits.set(container, initToken);
+
   // Clean up any previous engine attached to the same container
   for (let i = pJSDom.length - 1; i >= 0; i--) {
     if (pJSDom[i].canvasEl.parentElement === container) {
@@ -37,9 +41,9 @@ async function initParticles(
     }
   }
 
-  const existing = container.getElementsByClassName(CANVAS_CLASS);
-  while (existing.length > 0) {
-    existing[0].remove();
+  const existing = Array.from(container.getElementsByClassName(CANVAS_CLASS));
+  for (const el of existing) {
+    el.remove();
   }
 
   const canvasEl = document.createElement("canvas");
@@ -50,13 +54,33 @@ async function initParticles(
   container.appendChild(canvasEl);
 
   let engineRef: ParticlesEngine | null = null;
-  engineRef = await ParticlesEngine.create(canvasEl, resolvedParams, () => {
-    if (!engineRef) return;
-    const idx = pJSDom.indexOf(engineRef);
-    if (idx !== -1) {
-      pJSDom.splice(idx, 1);
+  try {
+    engineRef = await ParticlesEngine.create(canvasEl, resolvedParams, () => {
+      if (!engineRef) return;
+      const idx = pJSDom.indexOf(engineRef);
+      if (idx !== -1) {
+        pJSDom.splice(idx, 1);
+      }
+    });
+  } catch (err) {
+    canvasEl.remove();
+    if (pendingInits.get(container) === initToken) {
+      pendingInits.delete(container);
     }
-  });
+    throw err;
+  }
+
+  const superseded = pendingInits.get(container) !== initToken;
+  if (superseded) {
+    engineRef.destroy();
+    return null;
+  }
+  pendingInits.delete(container);
+
+  if (engineRef.isDestroyed || canvasEl.parentElement !== container) {
+    engineRef.destroy();
+    return null;
+  }
 
   pJSDom.push(engineRef);
   return engineRef;

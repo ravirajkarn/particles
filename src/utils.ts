@@ -42,6 +42,7 @@ export function deepExtend<T extends object>(destination: T, source: Record<stri
   return destination;
 }
 
+const MAX_POLYGON_CACHE_ENTRIES = 64;
 const polygonVertexCache = new Map<string, Float32Array>();
 
 export function getPolygonUnitVertices(
@@ -69,6 +70,9 @@ export function getPolygonUnitVertices(
     angle += interiorAngle;
   }
 
+  if (polygonVertexCache.size >= MAX_POLYGON_CACHE_ENTRIES) {
+    polygonVertexCache.clear();
+  }
   polygonVertexCache.set(key, verts);
   return verts;
 }

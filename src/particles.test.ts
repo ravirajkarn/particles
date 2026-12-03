@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { ParticlesEngine, particlesJS, pJSDom } from "./index.ts";
 import { deepExtend, drawPolygonShape, hexToRgb, isInModeList } from "./utils.ts";
 import { ALPHA_BUCKETS, PARAM, WasmKernel } from "./wasm-bridge.ts";
 
@@ -217,5 +218,337 @@ describe("C++ WebAssembly kernel", () => {
     kernel.step();
     expect(kernel.radiusBubble[0]).toBe(-1);
     expect(kernel.opacityBubble[0]).toBe(-1);
+  });
+
+  it("releases Wasm memory views on dispose and ignores subsequent calls", async () => {
+    const kernel = await WasmKernel.create(64);
+    expect(kernel.maxParticles).toBeGreaterThanOrEqual(64);
+    expect(kernel.x.length).toBe(kernel.maxParticles);
+
+    kernel.dispose();
+
+    expect(kernel.maxParticles).toBe(0);
+    expect(kernel.x.length).toBe(0);
+    expect(kernel.params.length).toBe(0);
+
+    kernel.ensureCapacity(1024, 0);
+    kernel.step();
+    kernel.resolveOverlap(0, 100, 100, false, 0, 0);
+    expect(kernel.getLinkCount()).toBe(0);
+    expect(kernel.getGrabCount()).toBe(0);
+  });
+});
+
+interface MockEnvState {
+  activeRafs: Set<number>;
+  activeListeners: Set<string>;
+  revokedUrls: string[];
+  createdUrls: string[];
+  container: MockElement;
+}
+
+class MockEventTarget {
+  private listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+  private activeTracker: Set<string>;
+  private prefix: string;
+
+  constructor(prefix: string, activeTracker: Set<string>) {
+    this.prefix = prefix;
+    this.activeTracker = activeTracker;
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: AddEventListenerOptions | boolean,
+  ): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+    const key = `${this.prefix}:${type}:${set.size}`;
+    this.activeTracker.add(key);
+
+    const opts = typeof options === "object" ? options : undefined;
+    if (opts?.signal) {
+      opts.signal.addEventListener(
+        "abort",
+        () => {
+          set?.delete(listener);
+          this.activeTracker.delete(key);
+        },
+        { once: true },
+      );
+    }
+  }
+
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  dispatchEvent(evt: Event): boolean {
+    const set = this.listeners.get(evt.type);
+    if (set) {
+      for (const fn of Array.from(set)) {
+        if (typeof fn === "function") fn(evt);
+        else fn.handleEvent(evt);
+      }
+    }
+    return true;
+  }
+}
+
+class MockElement extends MockEventTarget {
+  className = "";
+  style: Record<string, string> = {};
+  parentElement: MockElement | null = null;
+  children: MockElement[] = [];
+  offsetWidth = 800;
+  offsetHeight = 600;
+  width = 0;
+  height = 0;
+
+  constructor(prefix: string, activeTracker: Set<string>) {
+    super(prefix, activeTracker);
+  }
+
+  appendChild(child: MockElement): MockElement {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+
+  remove(): void {
+    if (this.parentElement) {
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+  }
+
+  getElementsByClassName(cls: string): MockElement[] {
+    return this.children.filter((c) => c.className === cls);
+  }
+
+  getBoundingClientRect(): DOMRect {
+    return { left: 0, top: 0, width: this.offsetWidth, height: this.offsetHeight } as DOMRect;
+  }
+
+  getContext(): CanvasRenderingContext2D {
+    return {
+      clearRect: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      arc: () => {},
+      rect: () => {},
+      closePath: () => {},
+      fill: () => {},
+      stroke: () => {},
+      drawImage: () => {},
+      globalAlpha: 1,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+    } as unknown as CanvasRenderingContext2D;
+  }
+}
+
+function withMockDom(run: (env: MockEnvState) => Promise<void>): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+  const savedCreateObjectURL = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  const savedRevokeObjectURL = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+  const saved = {
+    window: g.window,
+    document: g.document,
+    requestAnimationFrame: g.requestAnimationFrame,
+    cancelAnimationFrame: g.cancelAnimationFrame,
+    Image: g.Image,
+    fetch: g.fetch,
+  };
+
+  const activeRafs = new Set<number>();
+  const activeListeners = new Set<string>();
+  const createdUrls: string[] = [];
+  const revokedUrls: string[] = [];
+  let nextRafId = 1;
+  let nextUrlId = 1;
+
+  const container = new MockElement("container", activeListeners);
+  const mockWindow = new MockEventTarget("window", activeListeners);
+  const mockDocument = new MockEventTarget("document", activeListeners);
+
+  Object.assign(mockWindow, {
+    devicePixelRatio: 1,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+  });
+  Object.assign(mockDocument, {
+    hidden: false,
+    getElementById: (id: string) => (id === "particles-js" ? container : null),
+    createElement: (tag: string) => new MockElement(tag, activeListeners),
+  });
+
+  class MockImage extends MockEventTarget {
+    private _src = "";
+    constructor() {
+      super("img", activeListeners);
+    }
+    get src(): string {
+      return this._src;
+    }
+    set src(val: string) {
+      this._src = val;
+    }
+  }
+
+  g.window = mockWindow;
+  g.document = mockDocument;
+  g.requestAnimationFrame = () => {
+    const id = nextRafId++;
+    activeRafs.add(id);
+    return id;
+  };
+  g.cancelAnimationFrame = (id: number) => {
+    activeRafs.delete(id);
+  };
+  g.Image = MockImage;
+  URL.createObjectURL = () => {
+    const u = `blob:mock-${nextUrlId++}`;
+    createdUrls.push(u);
+    return u;
+  };
+  URL.revokeObjectURL = (u: string) => {
+    revokedUrls.push(u);
+  };
+
+  return run({ activeRafs, activeListeners, createdUrls, revokedUrls, container }).finally(() => {
+    for (let i = pJSDom.length - 1; i >= 0; i--) {
+      pJSDom[i].destroy();
+    }
+    g.window = saved.window;
+    g.document = saved.document;
+    g.requestAnimationFrame = saved.requestAnimationFrame;
+    g.cancelAnimationFrame = saved.cancelAnimationFrame;
+    g.Image = saved.Image;
+    g.fetch = saved.fetch;
+    if (savedCreateObjectURL) Object.defineProperty(URL, "createObjectURL", savedCreateObjectURL);
+    if (savedRevokeObjectURL) Object.defineProperty(URL, "revokeObjectURL", savedRevokeObjectURL);
+  });
+}
+
+describe("memory leak prevention", () => {
+  it("prevents orphaned engines on concurrent particlesJS calls", async () => {
+    await withMockDom(async ({ activeRafs, activeListeners, container }) => {
+      await Promise.all([
+        particlesJS("particles-js", { particles: { number: { value: 10 } } }),
+        particlesJS("particles-js", { particles: { number: { value: 20 } } }),
+        particlesJS("particles-js", { particles: { number: { value: 30 } } }),
+      ]);
+
+      expect(pJSDom).toHaveLength(1);
+      expect(container.children).toHaveLength(1);
+      expect(pJSDom[0].records.length).toBeGreaterThan(0);
+      expect(activeRafs.size).toBe(1);
+
+      pJSDom[0].destroy();
+
+      expect(pJSDom).toHaveLength(0);
+      expect(container.children).toHaveLength(0);
+      expect(activeRafs.size).toBe(0);
+      expect(activeListeners.size).toBe(0);
+    });
+  });
+
+  it("revokes pending SVG blob URLs and cleans up resources on destroy", async () => {
+    await withMockDom(
+      async ({ activeRafs, activeListeners, createdUrls, revokedUrls, container }) => {
+        (globalThis as Record<string, unknown>).fetch = () =>
+          Promise.resolve({
+            ok: true,
+            text: () => Promise.resolve('<svg><circle fill="#fff"/></svg>'),
+          });
+
+        const canvas = (
+          globalThis.document as unknown as { createElement: (t: string) => MockElement }
+        ).createElement("canvas");
+        container.appendChild(canvas);
+
+        const engine = await ParticlesEngine.create(canvas as unknown as HTMLCanvasElement, {
+          particles: {
+            number: { value: 5, density: { enable: false } },
+            shape: { type: "image", image: { src: "/test.svg", width: 10, height: 10 } },
+          },
+        });
+
+        // Wait for fetch microtasks to spawn pending SVG blob URLs
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(createdUrls).toHaveLength(5);
+        expect(revokedUrls).toHaveLength(0);
+
+        engine.destroy();
+
+        expect(revokedUrls).toHaveLength(5);
+        expect(new Set(revokedUrls)).toEqual(new Set(createdUrls));
+        expect(engine.records).toHaveLength(0);
+        expect(canvas.width).toBe(0);
+        expect(canvas.height).toBe(0);
+        expect(activeRafs.size).toBe(0);
+        expect(activeListeners.size).toBe(0);
+
+        // Post-destroy mutations are safe no-ops
+        engine.pushParticles(10);
+        engine.removeParticles(5);
+        engine.densityAutoParticles();
+        expect(engine.records).toHaveLength(0);
+      },
+    );
+  });
+
+  it("revokes SVG blob URLs when image loading errors", async () => {
+    await withMockDom(async ({ createdUrls, revokedUrls, container }) => {
+      const spawnedImages: MockEventTarget[] = [];
+      const BaseMockImage = globalThis.Image as unknown as new () => MockEventTarget;
+      globalThis.Image = class extends BaseMockImage {
+        constructor() {
+          super();
+          spawnedImages.push(this);
+        }
+      } as unknown as typeof Image;
+
+      (globalThis as Record<string, unknown>).fetch = () =>
+        Promise.resolve({
+          ok: true,
+          text: () => Promise.resolve('<svg><circle fill="#fff"/></svg>'),
+        });
+
+      const canvas = (
+        globalThis.document as unknown as { createElement: (t: string) => MockElement }
+      ).createElement("canvas");
+      container.appendChild(canvas);
+
+      const engine = await ParticlesEngine.create(canvas as unknown as HTMLCanvasElement, {
+        particles: {
+          number: { value: 2, density: { enable: false } },
+          shape: { type: "image", image: { src: "/broken.svg", width: 10, height: 10 } },
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(createdUrls).toHaveLength(2);
+      expect(revokedUrls).toHaveLength(0);
+
+      for (const img of spawnedImages) {
+        img.dispatchEvent({ type: "error" } as Event);
+      }
+
+      expect(revokedUrls).toHaveLength(2);
+      expect(new Set(revokedUrls)).toEqual(new Set(createdUrls));
+
+      engine.destroy();
+    });
   });
 });
